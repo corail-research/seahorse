@@ -48,6 +48,21 @@ Documentation = "https://github.com/corail-research/seahorse#readme"
 Issues = "https://github.com/corail-research/seahorse/issues"
 Source = "https://github.com/corail-research/seahorse"
 
+[tool.semantic_release]
+version_variables = [
+  "src/seahorse/__about__.py:__version__",
+]
+tag_format = "v{version}"
+commit_parser = "conventional"
+
+[tool.semantic_release.changelog]
+mode = "update"
+insertion_flag = "<!-- version list -->"
+
+[tool.semantic_release.changelog.default_templates]
+changelog_file = "CHANGELOG.md"
+mask_initial_release = false
+
 [tool.hatch.version]
 path = "src/seahorse/__about__.py"
 
