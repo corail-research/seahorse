@@ -183,6 +183,34 @@ class GameMaster:
             json.dumps(play_payload, default=lambda x: x.to_json()),
         )
 
+    def _players_payload(self) -> list[dict]:
+        """Builds the player entries included in end-of-game payloads."""
+        payload: list[dict] = []
+
+        for player in self.current_game_state.get_players():
+            proxy = self.id2player.get(player.get_id())
+
+            if proxy is None:
+                payload.append({
+                    "id": player.get_id(),
+                    "name": player.get_name(),
+                    "state": {},
+                })
+                continue
+
+            try:
+                payload.append(proxy.to_record())
+            except Exception as exc:
+                logger.exception("Could not build player record")
+                payload.append({
+                    "id": proxy.get_id(),
+                    "name": proxy.get_name(),
+                    "state": {},
+                    "state_error": repr(exc),
+                })
+
+        return payload
+
     async def play_game(self) -> list[Player]:
         """
         Executes a complete game from start to finish.
@@ -254,9 +282,7 @@ class GameMaster:
                 # We should define an abstract method for designers
                 # which will fill the infos according to their needs.
                 await self.emitter.sio.emit("done", json.dumps({
-                    "players": [{"id": player.get_id(),
-                                 "name": player.get_name()}
-                                for player in self.current_game_state.get_players()],
+                    "players": self._players_payload(),
                     "scores": self.get_scores(),
                     "custom_stats": self.get_custom_stats(),
                     "winners_id": [player.get_id()
@@ -284,8 +310,7 @@ class GameMaster:
 
         # TODO: Same as todo at line 170.
         await self.emitter.sio.emit("done", json.dumps({
-            "players": [{"id": player.get_id(), "name": player.get_name()}
-                        for player in self.current_game_state.get_players()],
+            "players": self._players_payload(),
             "scores": self.get_scores(),
             "custom_stats": self.get_custom_stats(),
             "winners_id": [player.get_id() for player in self.get_winner()],
@@ -345,10 +370,7 @@ class GameMaster:
 
                 # TODO: make this able to identify multiple invalid agents
                 await self.emitter.sio.emit("done", json.dumps({
-                    "players": [{"id": player.get_id(),
-                                 "name": player.get_name()}
-                                for player
-                                in self.current_game_state.get_players()],
+                    "players": self._players_payload(),
                     "invalid_id": current_player.get_id(),
                     "status": "invalid",
                 }))
@@ -364,9 +386,7 @@ class GameMaster:
             i += 1
 
         await self.emitter.sio.emit("done", json.dumps({
-            "players": [{"id": player.get_id(),
-                         "name": player.get_name()}
-                        for player in self.current_game_state.get_players()],
+            "players": self._players_payload(),
             "status": "valid",
         }))
 

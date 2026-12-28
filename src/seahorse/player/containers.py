@@ -1,4 +1,5 @@
 import asyncio
+import pickle
 import time
 
 from typing import Any
@@ -33,7 +34,7 @@ def container_player_loop(player: Player, in_queue: Queue,
             Queue for receiving game state data from the main process.
         out_queue:
             Queue for sending computed actions
-            and time back to the main process.
+            time and exported player state back to the main process.
         excpt_queue:
             Queue for sending eventual exceptions.
         gs:
@@ -46,17 +47,34 @@ def container_player_loop(player: Player, in_queue: Queue,
                 break
             current_state_json, remaining_time, kwargs = in_value
             current_state = gs.from_json(current_state_json)
-            start = time.time()
+            start = time.monotonic()
             action = player.compute_action(
                 current_state=current_state,
                 remaining_time=remaining_time,
                 **kwargs)
-            end = time.time()
+            end = time.monotonic()
 
-            out_queue.put((action.to_json(), end-start))
+            try:
+                # Serialize eagerly: the queue feeder thread may otherwise
+                # pickle a mutable state after the next turn has started.
+                state_blob = pickle.dumps(
+                    player.get_state(),
+                    protocol=pickle.HIGHEST_PROTOCOL,
+                )
+                state_error = None
+            except Exception as exc:
+                state_blob = None
+                state_error = repr(exc)
+
+            out_queue.put((
+                action.to_json(),
+                end-start,
+                state_blob,
+                state_error,
+            ))
     except Exception as e:
         excpt_queue.put(e)
-        out_queue.put((None, None))
+        out_queue.put((None, None, None, None))
 
 class PlayerContainer(Serializable):
     """
@@ -81,6 +99,9 @@ class PlayerContainer(Serializable):
             Queue for receiving expections from the player process.
         closed (bool):
             Boolean indicating if the container has been closed.
+        last_state_error (str | None):
+            Last error raised while exporting or restoring the
+            whitelisted player state, if any.
         process (Process):
             The AioProcess instance running the player.
 
@@ -105,6 +126,7 @@ class PlayerContainer(Serializable):
         self.out_queue: Queue = self.manager.AioQueue()
         self.excpt_queue: Queue = self.manager.AioQueue()
         self.closed = False
+        self.last_state_error: str | None = None
 
         self.process: Process = AioProcess(target=container_player_loop,
                                            daemon=True,
@@ -142,7 +164,7 @@ class PlayerContainer(Serializable):
         try:
             await self.in_queue.coro_put(
                     (current_state.to_json(), remaining_time, kwargs))
-            action_json, time_diff = await asyncio.wait_for(
+            result = await asyncio.wait_for(
                     self.out_queue.coro_get(), timeout=remaining_time)
         except Exception as e:
             while not self.out_queue.empty():
@@ -150,10 +172,24 @@ class PlayerContainer(Serializable):
             await self.close()
             raise e
 
+        action_json, time_diff, state_blob, state_error = result
+
+        self.last_state_error = state_error
+
         if action_json is None or time_diff is None:
             e = await self.excpt_queue.coro_get()
             await self.close()
             raise e
+
+        if state_blob is not None:
+            try:
+                self.contained_player.set_state(
+                    pickle.loads(state_blob)
+                )
+            except Exception as exc:
+                self.last_state_error = (
+                    f"state_restore_failed: {exc!r}"
+                )
 
         action_type = dill.loads(action_json["__action_type__"])
         return action_type.from_json(action_json), time_diff
@@ -183,8 +219,8 @@ class PlayerContainer(Serializable):
             This [Player][] instance is a local proxy object,
             not the actual [Player][] instance running in the
             remote container process.
-            **Attributes of this proxy are not synchronized
-            with the remote instance during game execution.**
+            Attributes listed in ``Player.EXPORTED_STATE_FIELDS`` are
+            synchronized after each play; other attributes are not.
         """
         return self.contained_player
 

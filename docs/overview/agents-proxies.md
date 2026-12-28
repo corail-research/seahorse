@@ -86,7 +86,7 @@ Proxies should be transmitted to the [`GameMaster`][seahorse.game.master.GameMas
 ### Detailed descriptions of each proxy
 
 #### [ContaineredPlayerProxy][seahorse.player.proxies.ContaineredPlayerProxy] - for local agent
-Uses a [`PlayerContainer`][seahorse.player.contrainers.PlayerContainer] (based on [`aioprocessing`](https://github.com/dano/aioprocessing)).
+Uses a [`PlayerContainer`][seahorse.player.containers.PlayerContainer] (based on [`aioprocessing`](https://github.com/dano/aioprocessing)).
 The agent runs in a separate process.
 Communication goes through multiprocessing queues.
 The master waits for the action using [asyncio.wait_for][]. If the timeout expires, the entire subprocess is terminated.
@@ -132,4 +132,3 @@ The table below helps you decide which proxy to use based on your needs.
 - [Time Limits and Fairness](time-fairness.md) – for timeout enforcement per proxy type.
 - [API Reference – Player][seahorse.player.player.Player]
 - [API Reference – Proxies][seahorse.player.proxies.PlayerProxy]
-
