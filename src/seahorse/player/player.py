@@ -94,24 +94,27 @@ class Player(Serializable):
             )
 
             if not isinstance(declared, frozenset):
-                raise TypeError(
+                msg = (
                     f"{klass.__name__}.EXPORTED_STATE_FIELDS must be a "
                     f"frozenset[str], not {type(declared).__name__}."
                 )
+                raise TypeError(msg)
 
             if not all(isinstance(field, str) for field in declared):
-                raise TypeError(
+                msg = (
                     f"{klass.__name__}.EXPORTED_STATE_FIELDS must only "
                     "contain strings."
                 )
+                raise TypeError(msg)
 
             forbidden = declared & Player._RECORD_ENVELOPE_FIELDS
             if forbidden:
-                raise ValueError(
+                msg = (
                     f"{klass.__name__}.EXPORTED_STATE_FIELDS contains "
                     f"reserved record fields: {sorted(forbidden)}. "
                     "These fields are already exported by id/name."
                 )
+                raise ValueError(msg)
 
             fields |= declared
 
@@ -138,10 +141,11 @@ class Player(Serializable):
                 missing.append(field)
 
         if missing:
-            raise AttributeError(
+            msg = (
                 f"{type(self).__name__}: exported state fields "
                 f"{missing!r} are declared but not set on the instance."
             )
+            raise AttributeError(msg)
 
         return state
 
@@ -196,11 +200,12 @@ class Player(Serializable):
                 for item in sorted(value, key=repr)
             ]
 
-        raise TypeError(
+        msg = (
             f"Field {field!r} contains a {type(value).__name__} which is "
             "not JSON-serializable. Export a primitive value or override "
             "get_record_state()."
         )
+        raise TypeError(msg)
 
     def to_record(self) -> dict[str, Any]:
         """Returns the player entry used in the ``done`` payload."""
