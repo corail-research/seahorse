@@ -1,5 +1,5 @@
 from abc import abstractmethod
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from itertools import cycle
 from typing import Any
 
@@ -9,6 +9,7 @@ from seahorse.game.stateful_action import StatefulAction
 from seahorse.game.stateless_action import StatelessAction
 from seahorse.player.player import Player
 from seahorse.utils.custom_exceptions import MethodNotImplementedError
+from seahorse.utils.warnings import deprecated, warn_deprecated
 from seahorse.utils.serializer import Serializable
 
 
@@ -17,7 +18,7 @@ class GameState(Serializable):
     Abstract base class representing a game state.
 
     The GameState class encapsulates all information about the current state
-    of a game, including scores, active player, and game representation.
+    of a game, including the active player, players and game representation.
     It serves as the foundation for game state management and transition logic.
 
 
@@ -27,41 +28,79 @@ class GameState(Serializable):
 
     Attributes:
         scores (dict[int, Any]):
-            Current scores for each player, keyed by player ID.
+            Optional compatibility attribute for game states that still use
+            the base score helpers.
         active_player (Player):
             Player whose turn it is to move.
         players (list[Player]):
             All players participating in the game.
         rep (Representation):
             Visual/abstract representation of the game state.
+
+    !!! warning "Deprecated since 1.4.0"
+        Score support in the ``GameState`` base class is deprecated and will
+        be removed in 2.0.0. Implement scores in a game-specific subclass.
     """
 
-    def __init__(self, scores: dict[int, Any], active_player: Player,
-                 players: list[Player], rep: Representation) -> None:
+    def __init__(
+        self,
+        scores: dict[int, Any] | None = None,
+        active_player: Player | None = None,
+        players: list[Player] | None = None,
+        rep: Representation | None = None
+    ) -> None:
         """
         Initializes a new instance of the GameState class.
 
+        !!! warning "Deprecated since 1.4.0"
+            Passing ``scores`` is deprecated and will be removed in 2.0.0.
+            Use keyword arguments to create a scoreless state.
+
         Args:
-            scores (dict[int, Any]):
-                The scores of the state for each player,
-                mapping player IDs to score values.
+            scores (dict[int, Any] | None):
+                Optional scores mapping. If omitted or None, the state is
+                scoreless. New games should implement scores in a subclass.
             active_player (Player): Player who is currently active
                 (whose turn it is).
             players (list[Player]): Complete list of players in the game.
             rep (Representation):
                 State representation data for both game logic and display.
+
+        Note:
+            For a scoreless state, prefer keyword arguments:
+            ``GameState(active_player=..., players=..., rep=...)``.
+            The legacy positional order ``(scores, active_player, players, rep)``
+            is still accepted during 1.x for backward compatibility.
         """
-        # TODO: A lot of games don't implement a straight score value at every state.
-        # It should maybe become non mandatory to implement a score for those games.
-        # Scores can then be part of the custom stats of a game.
-        self.scores = scores
+        if active_player is None or players is None or rep is None:
+            msg = (
+                "GameState requires active_player, players and rep. "
+                "For a scoreless state, use keyword arguments: "
+                "GameState(active_player=..., players=..., rep=...)."
+            )
+            raise TypeError(msg)
+
+        if scores is not None:
+            warn_deprecated(
+                "GameState(scores=...) is deprecated since 1.4.0 and "
+                "will be removed in 2.0.0. Implement scores in a "
+                "game-specific GameState subclass.",
+                stacklevel=3,
+                key=(type(self), "scores"),
+            )
+
+        self.scores = {} if scores is None else scores
         self.active_player = active_player
         self.players = players
-
         self.rep = rep
         self._possible_stateless_actions = None
         self._possible_stateful_actions = None
 
+    @deprecated(
+        "GameState.get_player_score() is deprecated",
+        since="1.4.0",
+        removed_in="2.0.0",
+    )
     def get_player_score(self, player: Player) -> float:
         """
         Retrieves the current score for a specific player.
@@ -71,6 +110,10 @@ class GameState(Serializable):
 
         Returns:
             float: The player's current score.
+
+        !!! warning "Deprecated since 1.4.0"
+            Base-class score support is deprecated and will be removed in
+            2.0.0. Implement score access in a game-specific state subclass.
         """
         return self.scores[player.get_id()]
 
@@ -97,12 +140,21 @@ class GameState(Serializable):
 
         return self.active_player
 
+    @deprecated(
+        "GameState.get_scores() is deprecated",
+        since="1.4.0",
+        removed_in="2.0.0",
+    )
     def get_scores(self) -> dict[int, Any]:
         """
         Retrieves all player scores as a dictionary.
 
         Returns:
             dict[int, float]: Dictionary mapping player IDs to their scores.
+
+        !!! warning "Deprecated since 1.4.0"
+            Base-class score support is deprecated and will be removed in
+            2.0.0. Returns an empty dictionary when the state has no scores.
         """
         return self.scores
 
@@ -216,7 +268,8 @@ class GameState(Serializable):
 
         Note:
             - Must handle game-specific rules and state transitions.
-            - Should compute new scores based on the action.
+            - If the game uses scores, compute/update them in the
+              game-specific state. Scores are optional.
             - Must determine the next active player on specific case.
             - Should return a new GameState instance (immutable pattern).
         """
@@ -287,14 +340,19 @@ class GameState(Serializable):
         """
         raise MethodNotImplementedError()
 
-    # TODO: see TODO in init function.
-    # If scores are non mandatory, this function should be removed.
-    @abstractmethod
+    @deprecated(
+        "GameState.compute_scores() is deprecated",
+        since="1.4.0",
+        removed_in="2.0.0",
+    )
     def compute_scores(self, play_info: Any) -> dict[int, Any]:
         """
         Computes or updates player scores based on game progress.
 
-        **Abstract method - MUST be implemented by game designers**
+        !!! warning "Deprecated since 1.4.0"
+            Scores are optional. This base-class method is deprecated and will
+            be removed in 2.0.0. Override it only if your game uses scores;
+            scoreless states can omit it.
 
         Args:
             play_info (Any):
@@ -302,11 +360,8 @@ class GameState(Serializable):
 
         Returns:
             dict[int, Any]: Updated scores for all players.
-
-        Raises:
-            MethodNotImplementedError: If not implemented in subclass.
         """
-        raise MethodNotImplementedError()
+        return {}
 
     @abstractmethod
     def is_done(self) -> bool:
@@ -328,20 +383,47 @@ class GameState(Serializable):
         """
         raise MethodNotImplementedError()
 
-    # TODO: see TODO in init function.
-    # If scores are non mandatory, their hash should be removed.
+    @staticmethod
+    def _hashable(value: Any) -> Any:
+        """Converts nested values into hashable equivalents for state hashing.
+
+        Lists and tuples become tuples, sets become frozensets, and mappings
+        become frozensets of ``(key, value)`` pairs.
+        """
+        if isinstance(value, Mapping):
+            return frozenset(
+                (key, GameState._hashable(item))
+                for key, item in value.items()
+            )
+        if isinstance(value, (list, tuple)):
+            return tuple(GameState._hashable(item) for item in value)
+        if isinstance(value, (set, frozenset)):
+            return frozenset(GameState._hashable(item) for item in value)
+        return value
+
     def __hash__(self) -> int:
         """
         Computes a hash value for the game state.
 
         Returns:
-            int: Hash value based on scores and representation.
+            int: Hash based on the representation, active player, player
+            IDs and, for backward compatibility during 1.x, optional scores.
 
-        Note:
-            Used for caching and equality comparison. Game designers
-            may need to override this for more precise hashing.
+        !!! warning "Deprecated since 1.4.0"
+            Score support in the base class is deprecated and will be removed
+            in 2.0.0. Game designers may need to override this for more precise
+            hashing.
         """
-        return hash((hash(frozenset(self.scores.items())), hash(self.rep)))
+        scores = getattr(self, "scores", None) or {}
+        return hash((
+            frozenset(
+                (player_id, self._hashable(score))
+                for player_id, score in scores.items()
+            ),
+            hash(self.rep),
+            self.active_player.get_id(),
+            tuple(player.get_id() for player in self.players),
+        ))
 
     def __eq__(self, value: "GameState") -> bool:
         """
@@ -351,34 +433,52 @@ class GameState(Serializable):
             value (GameState): Other game state to compare with.
 
         Returns:
-            bool: True if both game states have the same hash, False otherwise.
+            bool: True when representation, active player, player IDs and
+            optional scores are equal.
 
-        Note:
-            Uses hash comparison for efficiency.
-            Assumes well-behaved hash function with minimal collisions.
+        !!! warning "Deprecated since 1.4.0"
+            Optional scores remain in state equality for backward
+            compatibility during 1.x and will be removed in 2.0.0.
         """
-        return hash(self) == hash(value)
+        if not isinstance(value, GameState):
+            return NotImplemented
 
-    # TODO: see TODO in init function.
-    # If scores are non mandatory, part of the string can be removed.
+        scores = getattr(self, "scores", None) or {}
+        other_scores = getattr(value, "scores", None) or {}
+
+        return (
+            scores == other_scores
+            and self.rep == value.rep
+            and self.active_player.get_id() == value.active_player.get_id()
+            and [p.get_id() for p in self.players]
+                == [p.get_id() for p in value.players]
+        )
+
     def __str__(self) -> str:
         """
-        Human-readable string representation of the game state.
+        Human-readable string representation.
+
+        !!! warning "Deprecated since 1.4.0"
+            Scores are displayed only when the state provides them. Score
+            support in the base class will be removed in 2.0.0.
 
         Returns:
-            str: Formatted string showing scores and active player.
+            str: Formatted string showing optional scores and active player.
         """
-        to_print = (
-                f"Current scores are {self.get_scores()}.\n"
-                "Next person to play is player"
-                f"{self.get_active_player().get_id()} "
-                f"({self.get_active_player().get_name()}).\n"
+        scores = getattr(self, "scores", None)
+        prefix = f"Current scores are {scores}.\n" if scores else ""
+        return (
+            prefix
+            + "Next person to play is player"
+            + f"{self.get_active_player().get_id()} "
+            + f"({self.get_active_player().get_name()}).\n"
         )
-        return to_print
 
     @classmethod
     @abstractmethod
-    def from_json(cls, data: str, *, next_player: Player | None = None) -> "GameState":
+    def from_json(
+            cls, data: str, *,
+            active_player: Player | None = None) -> "GameState":
         """
         Deserializes a GameState from JSON data.
 
@@ -386,7 +486,7 @@ class GameState(Serializable):
 
         Args:
             data (str): JSON string containing serialized game state.
-            next_player (Player | None):
+            active_player (Player | None):
                 Player to set as active after deserialization.
 
         Returns:
@@ -396,8 +496,10 @@ class GameState(Serializable):
             MethodNotImplementedError: If not implemented in subclass.
 
         Note:
-            - Required for saving/loading game states
-            - Must handle serialization of all game-specific attributes
-            - Should work symmetrically with to_json() method from Serializable
+            - Required for saving/loading game states.
+            - Must handle serialization of all game-specific attributes.
+            - Score reconstruction, when applicable, belongs to the
+              game-specific subclass.
+            - Should work symmetrically with to_json().
         """
         raise MethodNotImplementedError()

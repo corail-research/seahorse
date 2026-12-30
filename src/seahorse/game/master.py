@@ -246,6 +246,9 @@ class GameMaster:
             - Disqualifies players who cause exceptions or timeout.
             - Broadcasts game state after each move.
             - Logs detailed game progression and final verdict.
+            - If the game state exposes scores, a disqualified player is
+              assigned -1e9 and the other players 1e9, when possible.
+              Scoreless game states skip the score update.
 
         Example:
             Print all winners after playing the game.
@@ -284,37 +287,54 @@ class GameMaster:
                         "threw the following exception:")
                     logger.error(e)
 
-                temp_score = copy.copy(self.current_game_state.get_scores())
-                temp_score[current_player.get_id()] = -1e9
+                scores = self.get_scores()
+                temp_score: dict[int, float] = {}
 
-                for other_player in [
+                if scores:
+                    temp_score = dict(scores)
+                    temp_score[current_player.get_id()] = -1e9
+
+                    for other_player in [
                         player.get_id()
                         for player in self.current_game_state.get_players()
-                        if player.get_id() != current_player.get_id()]:
-                    temp_score[other_player] = 1e9
+                        if player.get_id() != current_player.get_id()
+                    ]:
+                        temp_score[other_player] = 1e9
 
-                for key in temp_score.keys():
-                    logger.info(f"{self.id2player[key]}:{temp_score[key]}")
+                    for key in temp_score:
+                        logger.info(
+                            f"{self.id2player[key]}:{temp_score[key]}"
+                        )
 
-                for player in self.get_winner(
-                        looser_ids={current_player.get_id()}):
+                    setter = getattr(
+                        self.current_game_state, "set_scores", None
+                    )
+                    if setter is not None:
+                        setter(temp_score)
+                    elif hasattr(self.current_game_state, "scores"):
+                        self.current_game_state.scores = temp_score
+
+                    self.current_game_state._possible_stateless_actions = None
+                    self.current_game_state._possible_stateful_actions = None
+
+                self._invalidate_result_caches()
+
+                self.winner = [
+                    player
+                    for player in self.current_game_state.get_players()
+                    if player.get_id() != current_player.get_id()
+                ]
+
+                for player in self.winner:
                     logger.info(f"Winner - {player.get_name()}")
 
-                # TODO: This is counter productive.
-                # Seahorse is meant to be independant from the Abyss framework.
-                # We should define an abstract method for designers
-                # which will fill the infos according to their needs.
                 await self.emitter.sio.emit("done", json.dumps({
                     "players": self._players_payload(),
-                    "scores": self.get_scores(),
+                    "scores": temp_score,
                     "custom_stats": self.get_custom_stats(),
-                    "winners_id": [player.get_id()
-                                   for player in self.get_winner()],
+                    "winners_id": [player.get_id() for player in self.winner],
                     "status": "cancelled",
                 }))
-
-                logger.verdict(
-                    f"{current_player.get_name()} has been disqualified")
 
                 return self.winner
 
@@ -369,6 +389,7 @@ class GameMaster:
             logger.info(f"Player : {player.get_name()} - {player.get_id()}")
 
         i = 0
+        valid = True
         while not self.current_game_state.is_done() and i < k:
 
             current_player = self.get_current_game_state().get_active_player()
@@ -389,7 +410,8 @@ class GameMaster:
                                  f"{current_player}")
                 else:
                     logger.error(
-                        f"{self.current_game_state.get_active_player()} threw the following exception:")
+                        f"{self.current_game_state.get_active_player()} "
+                        "threw the following exception:")
                     logger.error(e)
 
                 # TODO: make this able to identify multiple invalid agents
@@ -398,9 +420,11 @@ class GameMaster:
                     "invalid_id": current_player.get_id(),
                     "status": "invalid",
                 }))
+                valid = False
 
                 logger.verdict(
                     f"Agent {current_player.get_name()} is invalid")
+                break
 
             logger.info(
                 f"Current game state: \n{self.current_game_state.get_rep()}")
@@ -409,13 +433,14 @@ class GameMaster:
 
             i += 1
 
-        await self.emitter.sio.emit("done", json.dumps({
-            "players": self._players_payload(),
-            "status": "valid",
-        }))
+        if valid:
+            await self.emitter.sio.emit("done", json.dumps({
+                "players": self._players_payload(),
+                "status": "valid",
+            }))
 
-        logger.verdict(
-            f"Validate agent(s): {[a.get_name() for a in self.players]}")
+            logger.verdict(
+                f"Validate agent(s): {[a.get_name() for a in self.players]}")
 
     def record_game(self, listeners: list[EventSlave] | None = None) -> None:
         """
@@ -454,7 +479,8 @@ class GameMaster:
 
     async def _close(self):
         """
-        Closes all player proxy connections and remove logger handler.
+        Closes all player proxy connections and removes the logger
+        handler.
 
         Returns:
             None: This method doesn't return a value.
@@ -493,6 +519,12 @@ class GameMaster:
         return self.current_game_state
 
     def _invalidate_result_caches(self) -> None:
+        """
+        Invalidates cached winner and custom statistics.
+
+        Called after a game state transition or a terminal score update so
+        the next access recomputes results from the current game state.
+        """
         for attr in ("winner", "custom_stats"):
             if hasattr(self, attr):
                 delattr(self, attr)
@@ -526,19 +558,16 @@ class GameMaster:
 
     def get_scores(self) -> dict[int, float]:
         """
-        Retrieves current scores for all players.
+        Retrieves current scores when the game state exposes them.
 
         Returns:
-            Dictionary mapping player IDs to their current scores.
+            dict[int, float]: Mapping from player ID to score. Returns an
+            empty dictionary when the current game state has no score
+            support.
 
-        Example:
-            Print all players scores.
-
-            ``` python
-            >>> scores = game_master.get_scores()
-            >>> for player_id, score in scores.items():
-            ...     print(f"Player {player_id}: {score}")
-            ```
+        Note:
+            Scores are optional. This method delegates to
+            ``current_game_state.get_scores()`` when it exists.
         """
         getter = getattr(self.current_game_state, "get_scores", None)
         if getter is None:
@@ -584,8 +613,8 @@ class GameMaster:
             List of Player objects who won the game.
 
         Note:
-            Must be implemented by game designers to define winning conditions.
-            Should analyze the current game state to determine winners.
-            This method is called internally by [get_winner][..get_winner].
+            Scores are optional. Do not assume that ``get_scores()`` returns
+            data; implement the winning condition using the game-specific
+            state logic.
         """
         raise MethodNotImplementedError()

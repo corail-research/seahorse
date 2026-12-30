@@ -1,4 +1,9 @@
-"""Deprecated compatibility alias for :mod:`seahorse.player.containers`."""
+"""Deprecated compatibility alias for `seahorse.player.containers`.
+
+!!! warning "Deprecated since 1.3.0"
+    Import ``PlayerContainer`` from :mod:`seahorse.player.containers`
+    instead. This alias will be removed in 2.0.0.
+"""
 
 from __future__ import annotations
 
