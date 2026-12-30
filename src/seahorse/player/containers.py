@@ -1,6 +1,7 @@
 import asyncio
 import pickle
 import time
+import traceback
 from typing import Any
 
 from aioprocessing import AioManager, AioProcess
@@ -71,8 +72,9 @@ def container_player_loop(player: Player, in_queue: Queue,
                 state_error,
             ))
     except Exception as e:
-        excpt_queue.put(e)
+        excpt_queue.put((e, traceback.format_exc()))
         out_queue.put((None, None, None, None))
+
 
 class PlayerContainer(Serializable):
     """
@@ -111,12 +113,19 @@ class PlayerContainer(Serializable):
     """
 
     def __init__(self, player: Player,
-                 gs: type[GameState] = GameState) -> None:
+                 gs: type[GameState] = GameState,
+                 *,
+                 daemon: bool = False) -> None:
         """
         Initializes the PlayerContainer with a player and starts the process.
 
         Args:
             player (Player): The Player instance to be containerized.
+            gs (type[GameState]): Game state class used to deserialize
+                incoming states.
+            daemon (bool): Whether the worker process is daemonic. Defaults
+                to False so agents can spawn child processes; the container
+                must then be closed explicitly.
         """
         self.contained_player = player
         self.manager: Manager = AioManager()
@@ -126,12 +135,14 @@ class PlayerContainer(Serializable):
         self.closed = False
         self.last_state_error: str | None = None
 
-        self.process: Process = AioProcess(target=container_player_loop,
-                                           daemon=True,
-                                           args=(player, self.in_queue,
-                                                 self.out_queue,
-                                                 self.excpt_queue,
-                                                 gs))
+        self.process: Process = AioProcess(
+                target=container_player_loop,
+                daemon=daemon,
+                args=(player,
+                      self.in_queue,
+                      self.out_queue,
+                      self.excpt_queue,
+                      gs))
 
         self.process.start()
 
@@ -152,32 +163,54 @@ class PlayerContainer(Serializable):
 
         Returns:
             Action: The chosen game action
-                that will be applied to the game state
+                that will be applied to the game state.
             float: The time (in seconds)
-                taken by the player to compute the action
+                taken by the player to compute the action.
 
         Raises:
-            Exception: If the player times out or encounters an error.
+            TimeoutError: If the player process exceeds remaining_time.
+            RuntimeError: If the worker reports an exception, or fails
+                without reporting one.
         """
         try:
             await self.in_queue.coro_put(
-                    (current_state.to_json(), remaining_time, kwargs))
+                (current_state.to_json(), remaining_time, kwargs)
+            )
             result = await asyncio.wait_for(
-                    self.out_queue.coro_get(), timeout=remaining_time)
-        except Exception as e:
+                self.out_queue.coro_get(), timeout=remaining_time
+            )
+        except Exception:
             while not self.out_queue.empty():
                 self.out_queue.get_nowait()
-            await self.close()
-            raise e
+            await self.close(force=True)
+            raise
 
         action_json, time_diff, state_blob, state_error = result
 
         self.last_state_error = state_error
 
         if action_json is None or time_diff is None:
-            e = await self.excpt_queue.coro_get()
-            await self.close()
-            raise e
+            try:
+                exception_payload = await asyncio.wait_for(
+                    self.excpt_queue.coro_get(), timeout=1.0
+                )
+            except asyncio.TimeoutError:
+                exception_payload = RuntimeError(
+                    "Player process failed without reporting an exception"
+                )
+
+            await self.close(force=True)
+
+            if isinstance(exception_payload, tuple):
+                exc, tb = exception_payload
+                if isinstance(exc, BaseException):
+                    raise RuntimeError(
+                        f"{type(exc).__name__}: {exc}\n{tb}"
+                    ) from exc
+            elif isinstance(exception_payload, BaseException):
+                raise exception_payload
+
+            raise RuntimeError(str(exception_payload))
 
         if state_blob is not None:
             try:
@@ -194,19 +227,63 @@ class PlayerContainer(Serializable):
         )
         return action_type.from_json(action_json), time_diff
 
-    async def close(self) -> None:
+    async def close(self, *, force: bool = False) -> None:
         """
-        Closes the player container and cleans up resources.
+        Closes the container and stops the player process.
 
-        Stops the player process, clears queues, and shuts down the manager.
+        Args:
+            force (bool): If True, skip the graceful stop request and
+                terminate the worker immediately. Defaults to False.
+
+        Note:
+            The worker receives a short grace period after the stop request,
+            then is terminated and finally killed if it is still alive.
+            The manager is shut down after the process has stopped.
         """
-        if not self.closed:
-            self.closed = True
-            self.in_queue.put_nowait(None)
-            await asyncio.sleep(.1)
-            while not self.in_queue.empty():
-                self.in_queue.get_nowait()
+        if self.closed:
+            return
+        self.closed = True
+
+        if not force:
+            try:
+                self.in_queue.put_nowait(None)
+            except Exception:
+                pass
+
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(self.process.join, 0.5),
+                    timeout=1.0,
+                )
+            except Exception:
+                pass
+
+        if self.process.is_alive():
+            self.process.terminate()
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(self.process.join, 1.0),
+                    timeout=2.0,
+                )
+            except Exception:
+                pass
+
+        if self.process.is_alive():
+            self.process.kill()
+            try:
+                await asyncio.to_thread(self.process.join, 1.0)
+            except Exception:
+                pass
+
+        try:
+            self.process.close()
+        except Exception:
+            pass
+
+        try:
             self.manager.shutdown()
+        except Exception:
+            pass
 
     def get_player(self) -> Player:
         """
@@ -251,7 +328,13 @@ class PlayerContainer(Serializable):
 
         Returns:
             Any: The attribute value from the contained player.
+
+        Raises:
+            AttributeError: If the container is not initialized yet or the
+                attribute is a special method.
         """
+        if attr.startswith("__") or "contained_player" not in self.__dict__:
+            raise AttributeError(attr)
         return getattr(self.contained_player, attr)
 
     def __hash__(self) -> int:
