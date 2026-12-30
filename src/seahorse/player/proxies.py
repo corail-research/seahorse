@@ -1,3 +1,4 @@
+import asyncio
 import functools
 import json
 import time
@@ -397,6 +398,11 @@ class RemotePlayerProxy(PlayerProxy, EventSlave):
 
         Args:
             label (str): The event name to emit (e.g., "turn", "move").
+
+        Note:
+            The wait for the remote response is bounded by the remaining
+            time supplied by the game master. On timeout, ``TimeoutError``
+            is raised so the master can disqualify the player.
         """
         def meta_wrapper(fun: Callable):
             @functools.wraps(fun)
@@ -414,8 +420,17 @@ class RemotePlayerProxy(PlayerProxy, EventSlave):
                 emit_data = (state_data, remaining_time, kwargs)
                 master = EventMaster.get_instance()
                 await master.sio.emit(label, emit_data, to=self.sid)
-                out = await master.wait_for_next_play(self.sid)
-                return out
+                try:
+                    return await asyncio.wait_for(
+                        master.wait_for_next_play(self.sid),
+                        timeout=remaining_time,
+                    )
+                except TimeoutError as exc:
+                    msg = (
+                        f"Remote player {self} did not answer within "
+                        f"{remaining_time}s"
+                    )
+                    raise TimeoutError(msg) from exc
 
             return wrapper
 
@@ -574,7 +589,9 @@ class LocalPlayerProxy(PlayerProxy, EventSlave):
     """
 
     def __init__(self, wrapped_player: Player,
-                 gs: type[GameState] = GameState) -> None:
+                 gs: type[GameState] = GameState,
+                 *,
+                 use_worker: bool = False) -> None:
         """
         Initializes a LocalPlayerProxy with a local player and GameState type.
 
@@ -585,8 +602,18 @@ class LocalPlayerProxy(PlayerProxy, EventSlave):
                 The GameState class used for deserializing
                 incoming game states.
                 Defaults to the base GameState class.
+            use_worker (bool):
+                If True, compute actions in a separate
+                [PlayerContainer][seahorse.player.containers.PlayerContainer]
+                process. Defaults to False. The agent must be picklable and
+                importable by the worker process.
         """
         self.wrapped_player = wrapped_player
+        self._worker: PlayerContainer | None = (
+            PlayerContainer(wrapped_player, gs=gs)
+            if use_worker
+            else None
+        )
         self.activate(self.wrapped_player.name, wrapped_player.get_id())
 
         @self.sio.on("turn")
@@ -595,17 +622,29 @@ class LocalPlayerProxy(PlayerProxy, EventSlave):
                 f"{self.wrapped_player.get_name()} is playing")
             logger.debug(f"Data received : {data}")
 
-            state = gs.from_json(
-                data[0],
-                active_player=self.wrapped_player)
-            extra_kwargs = (
-                data[2]
-                if len(data) > 2 and isinstance(data[2], dict)
-                else {})
-            action, _ = await self.play(
-                state,
-                remaining_time=data[1],
-                **extra_kwargs)
+            try:
+                state = gs.from_json(
+                    data[0],
+                    active_player=self.wrapped_player)
+                extra_kwargs = (
+                    data[2]
+                    if len(data) > 2 and isinstance(data[2], dict)
+                    else {})
+                action, _ = await self.play(
+                    state,
+                    remaining_time=data[1],
+                    **extra_kwargs)
+            except Exception as exc:
+                logger.exception(
+                    f"{self.wrapped_player.get_name()} failed to play"
+                )
+                if self.connected:
+                    await self.sio.emit(
+                        "turn_error",
+                        f"{type(exc).__name__}: {exc}",
+                    )
+                return
+
             logger.info(
                 f"{self.wrapped_player} played the following action : \n"
                 f"{action}")
@@ -660,9 +699,21 @@ class LocalPlayerProxy(PlayerProxy, EventSlave):
                 taken by the player to compute the action.
 
         Note:
+            When the proxy was initialized with ``use_worker=True``,
+            computation and timeout handling are delegated to its
+            PlayerContainer. Otherwise the wrapped player runs in the
+            current process.
+
+        Note:
             The `@event_emitting("action")` decorator ensures
             the result is also broadcast to any connected listeners.
         """
+        if self._worker is not None:
+            return await self._worker.play(
+                current_state=current_state,
+                remaining_time=remaining_time,
+                **kwargs,
+            )
 
         start = time.monotonic()
         action = self.wrapped_player.compute_action(
@@ -678,9 +729,13 @@ class LocalPlayerProxy(PlayerProxy, EventSlave):
 
     async def close(self) -> None:
         """
-        Closes the connection for this local proxy and free up resources.
+        Closes the connection and, in worker mode, stops the player process.
         """
-        return await self.close_connection()
+        try:
+            await self.close_connection()
+        finally:
+            if self._worker is not None:
+                await self._worker.close()
 
     def to_player(self) -> Player:
         """

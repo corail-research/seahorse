@@ -357,6 +357,28 @@ class EventMaster:
                     "attached": False
                 }
 
+            @self.sio.on("turn_error")
+            async def handle_turn_error(sid: str, message: str):
+                """
+                Handles an error reported by a remote player.
+
+                Args:
+                    sid (str): Session ID of the client reporting the error.
+                    message (str): Error description sent by the client.
+                """
+                try:
+                    idf = self._sid2ident[sid]
+                    client = self._identified_clients[idf]
+                except KeyError:
+                    return
+
+                logger.warning(
+                    f"Player {idf} reported an error: {message}"
+                )
+                client["incoming"].appendleft(
+                    (RuntimeError(message), 0.0)
+                )
+
             # Setting the singleton instance
             EventMaster._instance = self
 
@@ -372,8 +394,10 @@ class EventMaster:
 
         Returns:
             The received action as a [StatefulAction][....stateful_action.StatefulAction]
-
             Time difference (computation time) from the client
+
+        Raises:
+            RuntimeError: If the remote player reported an execution error.
         """
         # TODO: revise sanity checks to avoid critical errors
         # TODO: this force to emit a statefull action
@@ -382,8 +406,10 @@ class EventMaster:
         id_client = self._identified_clients[self._sid2ident[sid]]
         while not len(id_client["incoming"]):
             await asyncio.sleep(.1)
-        logger.info("Action received")
+        logger.info("Response received")
         action_json, time_diff = id_client["incoming"].pop()
+        if isinstance(action_json, BaseException):
+            raise action_json
         if isinstance(action_json, str):
             action_json = json.loads(action_json)
 
