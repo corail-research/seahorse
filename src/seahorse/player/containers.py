@@ -1,9 +1,7 @@
 import asyncio
 import pickle
 import time
-
 from typing import Any
-import dill
 
 from aioprocessing import AioManager, AioProcess
 from aioprocessing.managers import AioSyncManager as Manager
@@ -191,7 +189,9 @@ class PlayerContainer(Serializable):
                     f"state_restore_failed: {exc!r}"
                 )
 
-        action_type = dill.loads(action_json["__action_type__"])
+        action_type = Serializable.decode_type(
+            action_json["__action_type__"]
+        )
         return action_type.from_json(action_json), time_diff
 
     async def close(self) -> None:

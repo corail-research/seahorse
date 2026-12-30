@@ -98,24 +98,23 @@ class Piece(Serializable):
         """
         return hash((hash(self.get_type()), hash(self.owner_id)))
 
-    def __eq__(self, other: Piece) -> bool:
+    def __eq__(self, other: object) -> bool:
         """
-        Compares two pieces for equality.
+        Compares two pieces structurally.
 
         Args:
-            other (Piece): Other Piece to compare with.
-
-        Raises:
-            ValueError: If other object is not a Piece.
+            other (object): Other object to compare with.
 
         Returns:
             bool: True if both pieces have the same type and owner,
                 False otherwise.
         """
         if not isinstance(other, Piece):
-            msg = "Must compare two Piece object for equality"
-            raise ValueError(msg)
-        return hash(self) == hash(other)
+            return NotImplemented
+        return (
+            self.piece_type == other.piece_type
+            and self.owner_id == other.owner_id
+        )
 
     def to_json(self) -> dict:
         """
@@ -213,32 +212,33 @@ class Board(Representation):
 
     def __hash__(self) -> int:
         """
-        Computes a hash based on board state (positions and pieces).
+        Computes a hash based on the board state and its dimensions.
 
         Returns:
             int: Hash value of the board state.
         """
-        return hash(frozenset([(hash(pos), hash(piece))
-                               for pos, piece in self.env.items()]))
+        return hash((
+            frozenset(self.env.items()),
+            tuple(self.dimensions),
+        ))
 
-    def __eq__(self, other: Board) -> bool:
+    def __eq__(self, other: object) -> bool:
         """
-        Compares two boards for equality.
+        Compares two boards structurally.
 
         Args:
-            other (Board): Other Board to compare with.
-
-        Raises:
-            ValueError: If other object is not a Board.
+            other (object): Other object to compare with.
 
         Returns:
             bool: True if both boards have the same pieces at the same
-                positions, False otherwise.
+                positions and the same dimensions, False otherwise.
         """
         if not isinstance(other, Board):
-            msg = "Must compare two Board object for equality"
-            raise ValueError(msg)
-        return hash(self) == hash(other)
+            return NotImplemented
+        return (
+            self.env == other.env
+            and tuple(self.dimensions) == tuple(other.dimensions)
+        )
 
     def __str__(self) -> str:
         """

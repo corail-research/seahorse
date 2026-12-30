@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
-import dill
-
 from seahorse.game.action import Action
+from seahorse.utils.serializer import Serializable
 
 if TYPE_CHECKING:
     from seahorse.game.game_state import GameState
@@ -92,18 +92,21 @@ class StatefulAction(Action):
 
     def __eq__(self, value: object) -> bool:
         """
-        Compares two StatefulActions for equality.
+        Compares two StatefulActions structurally.
 
         Args:
             value (object): Other object to compare with.
 
         Returns:
-            bool:
-                True if both actions have
-                the same current and
+            bool: True if both actions have structurally equal current and
                 next game states.
         """
-        return hash(self) == hash(value)
+        if not isinstance(value, StatefulAction):
+            return NotImplemented
+        return (
+            self.current_game_state == value.current_game_state
+            and self.next_game_state == value.next_game_state
+        )
 
     def __str__(self) -> str:
         """
@@ -122,16 +125,62 @@ class StatefulAction(Action):
         Serializes the action to a JSON-compatible dictionary.
 
         Returns:
-            dict: Dictionary containing both game states.
+            dict: Dictionary containing both game states, the encoded
+                concrete action class and any additional subclass fields.
         """
-        return {"current_game_state": self.current_game_state.to_json(),
-                "next_game_state": self.next_game_state.to_json(),
-                "__action_type__": dill.dumps(type(self)),
-                "__game_state_type__": dill.dumps(type(self.next_game_state))}
+        payload = {
+            key: value
+            for key, value in self.__dict__.items()
+            if key not in ("current_game_state", "next_game_state")
+        }
+        payload.update({
+            "current_game_state": self.current_game_state.to_json(),
+            "next_game_state": self.next_game_state.to_json(),
+            "__action_type__": Serializable.encode_type(type(self)),
+            "__game_state_type__": Serializable.encode_type(
+                type(self.next_game_state)
+            ),
+        })
+        return payload
 
     @classmethod
-    def from_json(cls, data: dict) -> StatefulAction:
-        game_state_type = dill.loads(data["__game_state_type__"])
-        current_st = game_state_type.from_json(data["current_game_state"])
-        next_st = game_state_type.from_json(data["next_game_state"])
-        return StatefulAction(current_st, next_st)
+    def from_json(cls, data: dict | str) -> StatefulAction:
+        """
+        Restores a stateful action, including its concrete subclass.
+
+        Args:
+            data (dict | str): JSON string or decoded payload produced by
+                ``to_json()``.
+
+        Returns:
+            StatefulAction: Action reconstructed as its encoded concrete
+                class, with both game states and additional subclass
+                attributes restored.
+        """
+        if isinstance(data, str):
+            data = json.loads(data)
+
+        action_type = Serializable.decode_type(data["__action_type__"])
+        game_state_type = Serializable.decode_type(data["__game_state_type__"])
+
+        current_st = game_state_type.from_json(
+            data["current_game_state"]
+        )
+        next_st = game_state_type.from_json(
+            data["next_game_state"]
+        )
+
+        obj = action_type.__new__(action_type)
+        for key, value in data.items():
+            if key in (
+                "current_game_state",
+                "next_game_state",
+                "__action_type__",
+                "__game_state_type__",
+            ):
+                continue
+            setattr(obj, key, value)
+
+        obj.current_game_state = current_st
+        obj.next_game_state = next_st
+        return obj

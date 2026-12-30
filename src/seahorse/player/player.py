@@ -281,22 +281,24 @@ class Player(Serializable):
         """
         return self.id
 
-    def __eq__(self, value: Player) -> bool:
+    def __eq__(self, value: object) -> bool:
         """
-        Compares two players for equality.
+        Compares two players by identity.
 
         Args:
-            value (Player): Other player to compare with.
+            value (object): Other object to compare with.
 
         Returns:
-            bool: True if both players have the same hash (same ID),
-                False otherwise.
+            bool: True if both elements are Player instances with the same
+                identifier, False otherwise.
 
         Note:
-            Uses hashes rather than memory identity to allow comparison
-            of serialized/deserialized players.
+            Comparing players of different concrete classes is supported:
+            only the identifier determines identity.
         """
-        return hash(self) == hash(value)
+        if not isinstance(value, Player):
+            return NotImplemented
+        return self.get_id() == value.get_id()
 
     def __str__(self) -> str:
         """
