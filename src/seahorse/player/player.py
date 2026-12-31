@@ -5,6 +5,8 @@ from abc import abstractmethod
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar
 
+from loguru import logger
+
 from seahorse.game.action import Action
 from seahorse.utils.custom_exceptions import MethodNotImplementedError
 from seahorse.utils.serializer import Serializable
@@ -163,9 +165,12 @@ class Player(Serializable):
 
             try:
                 setattr(self, field, value)
-            except AttributeError:
+            except AttributeError as exc:
                 # Exported computed/read-only properties are not restorable.
-                pass
+                logger.debug(
+                    f"Field {field!r} is not restorable on "
+                    f"{type(self).__name__}: {exc}"
+                )
 
     def get_record_state(self) -> dict[str, Any]:
         """Returns a JSON-serializable projection of the whitelisted state."""

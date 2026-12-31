@@ -321,8 +321,11 @@ class EventMaster:
                     self._identified_clients[self._sid2ident[sid]]["incoming"]\
                             .appendleft((action, elapsed))
                 # Plainly throw away packets from disconnected clients
-                except KeyError:
-                    pass
+                except KeyError as exc:
+                    logger.debug(
+                        f"Discarding action from unidentified client "
+                        f"{sid}: {exc}"
+                    )
 
             @self.sio.on("identify")
             async def handle_identify(sid: str, data: str):
@@ -556,8 +559,10 @@ class EventMaster:
             for pending_task in all_pending_tasks:
                 try:
                     pending_task.cancel()
-                except asyncio.CancelledError:
-                    pass
+                except asyncio.CancelledError as exc:
+                    logger.debug(
+                        f"Pending task was already cancelled: {exc}"
+                    )
 
             # Cleanup runner to release socket
             await self.runner.cleanup()

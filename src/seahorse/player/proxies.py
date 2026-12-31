@@ -621,6 +621,7 @@ class LocalPlayerProxy(PlayerProxy, EventSlave):
             logger.info(
                 f"{self.wrapped_player.get_name()} is playing")
             logger.debug(f"Data received : {data}")
+            extra_len = 2
 
             try:
                 state = gs.from_json(
@@ -628,7 +629,7 @@ class LocalPlayerProxy(PlayerProxy, EventSlave):
                     active_player=self.wrapped_player)
                 extra_kwargs = (
                     data[2]
-                    if len(data) > 2 and isinstance(data[2], dict)
+                    if len(data) > extra_len and isinstance(data[2], dict)
                     else {})
                 action, _ = await self.play(
                     state,

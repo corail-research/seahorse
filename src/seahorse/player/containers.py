@@ -8,6 +8,7 @@ from aioprocessing import AioManager, AioProcess
 from aioprocessing.managers import AioSyncManager as Manager
 from aioprocessing.process import AioProcess as Process
 from aioprocessing.queues import AioQueue as Queue
+from loguru import logger
 
 from seahorse.game.action import Action
 from seahorse.game.game_state import GameState
@@ -204,9 +205,8 @@ class PlayerContainer(Serializable):
             if isinstance(exception_payload, tuple):
                 exc, tb = exception_payload
                 if isinstance(exc, BaseException):
-                    raise RuntimeError(
-                        f"{type(exc).__name__}: {exc}\n{tb}"
-                    ) from exc
+                    msg = f"{type(exc).__name__}: {exc}\n{tb}"
+                    raise RuntimeError(msg) from exc
             elif isinstance(exception_payload, BaseException):
                 raise exception_payload
 
@@ -247,16 +247,22 @@ class PlayerContainer(Serializable):
         if not force:
             try:
                 self.in_queue.put_nowait(None)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    f"Could not send the stop sentinel to "
+                    f"player {self.contained_player.get_id()}: {exc}"
+                )
 
             try:
                 await asyncio.wait_for(
                     asyncio.to_thread(self.process.join, 0.5),
                     timeout=1.0,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    f"Player {self.contained_player.get_id()} did not stop "
+                    f"gracefully: {exc}"
+                )
 
         if self.process.is_alive():
             self.process.terminate()
@@ -265,25 +271,37 @@ class PlayerContainer(Serializable):
                     asyncio.to_thread(self.process.join, 1.0),
                     timeout=2.0,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    f"Player {self.contained_player.get_id()} did not stop "
+                    f"after terminate: {exc}"
+                )
 
         if self.process.is_alive():
             self.process.kill()
             try:
                 await asyncio.to_thread(self.process.join, 1.0)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    f"Player {self.contained_player.get_id()} did not stop "
+                    f"after kill: {exc}"
+                )
 
         try:
             self.process.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                f"Could not close the process for "
+                f"player {self.contained_player.get_id()}: {exc}"
+            )
 
         try:
             self.manager.shutdown()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                f"Could not shut down the manager for "
+                f"player {self.contained_player.get_id()}: {exc}"
+            )
 
     def get_player(self) -> Player:
         """

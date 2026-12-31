@@ -1,4 +1,3 @@
-import copy
 import json
 import sys
 from abc import abstractmethod
@@ -98,7 +97,8 @@ class GameMaster:
         self.players = list(initial_game_state.players)
 
         if not self.players:
-            raise ValueError("The initial game state must contain players.")
+            msg = "The initial game state must contain players."
+            raise ValueError(msg)
 
         if not isinstance(players_iterator, Iterable):
             msg = "Player iterator must be a valid iterator object"
@@ -121,19 +121,20 @@ class GameMaster:
         for proxy in players_proxy:
             player_id = proxy.get_id()
             if player_id in self.id2player:
-                raise PlayerDuplicateError(
-                    f"Duplicate player id in proxies: {player_id}"
-                )
+                msg = f"Duplicate player id in proxies: {player_id}"
+                raise PlayerDuplicateError(msg)
+
             self.id2player[player_id] = proxy
 
         state_ids = {player.get_id() for player in self.players}
         proxy_ids = set(self.id2player)
         if state_ids != proxy_ids:
-            raise ValueError(
+            msg = (
                 "Player proxies do not match game state players: "
                 f"missing={sorted(state_ids - proxy_ids)}, "
                 f"extra={sorted(proxy_ids - state_ids)}"
             )
+            raise ValueError(msg)
 
         self.remaining_time = {
             player.get_id(): time_limit for player in self.players}
@@ -496,8 +497,11 @@ class GameMaster:
         if handler_id is not None:
             try:
                 logger.remove(handler_id)
-            except ValueError:
-                pass
+            except ValueError as exc:
+                logger.debug(
+                    f"Logger handler {handler_id} was already removed: "
+                    f"{exc}"
+                )
             self._log_handler_id = None
 
     def get_name(self) -> str:

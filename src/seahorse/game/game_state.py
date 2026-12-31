@@ -345,7 +345,7 @@ class GameState(Serializable):
         since="1.4.0",
         removed_in="2.0.0",
     )
-    def compute_scores(self, play_info: Any) -> dict[int, Any]:
+    def compute_scores(self, _play_info: Any) -> dict[int, Any]:
         """
         Computes or updates player scores based on game progress.
 
