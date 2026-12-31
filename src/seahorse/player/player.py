@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import builtins
 from abc import abstractmethod
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from seahorse.game.action import Action
 from seahorse.utils.custom_exceptions import MethodNotImplementedError
@@ -24,6 +25,10 @@ class Player(Serializable):
     Attributes:
         id (int): Unique identifier for the player.
         name (str): Display name of the player.
+        EXPORTED_STATE_FIELDS (frozenset[str]):
+            Whitelist of instance attributes exported from the player
+            process to the game master. Subclasses add their own fields
+            by overriding this class attribute with a frozenset.
 
     Example:
         Create and print a [Player][] object.
@@ -38,6 +43,17 @@ class Player(Serializable):
         Player Alice(140735688043456)
         ```
     """
+
+    _RECORD_ENVELOPE_FIELDS: ClassVar[frozenset[str]] = frozenset({
+        "id",
+        "name",
+    })
+
+    EXPORTED_STATE_FIELDS: ClassVar[frozenset[str]] = frozenset()
+
+    def __init_subclass__(cls, **kwargs) -> None:
+        super().__init_subclass__(**kwargs)
+        cls._validate_exported_state_fields()
 
     def __init__(self, name: str = "bob", *,
                  id: int | None = None, **_) -> None:
@@ -62,6 +78,142 @@ class Player(Serializable):
             self.id = builtins.id(self)
         else:
             self.id = id
+
+    @classmethod
+    def _validate_exported_state_fields(cls) -> None:
+        cls.exported_state_fields()
+
+    @classmethod
+    def exported_state_fields(cls) -> frozenset[str]:
+        """Returns the union of exported state fields declared in the MRO."""
+        fields: frozenset[str] = frozenset()
+
+        for klass in reversed(cls.__mro__):
+            declared = klass.__dict__.get(
+                "EXPORTED_STATE_FIELDS", frozenset()
+            )
+
+            if not isinstance(declared, frozenset):
+                msg = (
+                    f"{klass.__name__}.EXPORTED_STATE_FIELDS must be a "
+                    f"frozenset[str], not {type(declared).__name__}."
+                )
+                raise TypeError(msg)
+
+            if not all(isinstance(field, str) for field in declared):
+                msg = (
+                    f"{klass.__name__}.EXPORTED_STATE_FIELDS must only "
+                    "contain strings."
+                )
+                raise TypeError(msg)
+
+            forbidden = declared & Player._RECORD_ENVELOPE_FIELDS
+            if forbidden:
+                msg = (
+                    f"{klass.__name__}.EXPORTED_STATE_FIELDS contains "
+                    f"reserved record fields: {sorted(forbidden)}. "
+                    "These fields are already exported by id/name."
+                )
+                raise ValueError(msg)
+
+            fields |= declared
+
+        return fields
+
+    def get_state_fields(self) -> frozenset[str]:
+        """Returns the effective state whitelist for this instance."""
+        return type(self).exported_state_fields()
+
+    def get_state(self) -> dict[str, Any]:
+        """Returns the raw whitelisted state values.
+
+        The returned mapping is intended for transport between the player
+        process and the game master. Missing declared fields are reported
+        instead of being silently omitted.
+        """
+        state: dict[str, Any] = {}
+        missing: list[str] = []
+
+        for field in sorted(self.get_state_fields()):
+            try:
+                state[field] = getattr(self, field)
+            except AttributeError:
+                missing.append(field)
+
+        if missing:
+            msg = (
+                f"{type(self).__name__}: exported state fields "
+                f"{missing!r} are declared but not set on the instance."
+            )
+            raise AttributeError(msg)
+
+        return state
+
+    def set_state(self, state: dict[str, Any]) -> None:
+        """Restores whitelisted state fields in place.
+
+        Fields outside the whitelist are left untouched, which preserves
+        caches and other non-exported attributes in the master process.
+        """
+        allowed = self.get_state_fields()
+
+        for field, value in state.items():
+            if field not in allowed or field == "id":
+                continue
+
+            try:
+                setattr(self, field, value)
+            except AttributeError:
+                # Exported computed/read-only properties are not restorable.
+                pass
+
+    def get_record_state(self) -> dict[str, Any]:
+        """Returns a JSON-serializable projection of the whitelisted state."""
+        return {
+            field: self._to_record_value(value, field)
+            for field, value in self.get_state().items()
+        }
+
+    @staticmethod
+    def _to_record_value(value: Any, field: str) -> Any:
+        if value is None or isinstance(value, (bool, int, float, str)):
+            return value
+
+        if isinstance(value, Serializable):
+            return Player._to_record_value(value.to_json(), field)
+
+        if isinstance(value, Mapping):
+            return {
+                str(key): Player._to_record_value(item, field)
+                for key, item in value.items()
+            }
+
+        if isinstance(value, (list, tuple)):
+            return [
+                Player._to_record_value(item, field)
+                for item in value
+            ]
+
+        if isinstance(value, (set, frozenset)):
+            return [
+                Player._to_record_value(item, field)
+                for item in sorted(value, key=repr)
+            ]
+
+        msg = (
+            f"Field {field!r} contains a {type(value).__name__} which is "
+            "not JSON-serializable. Export a primitive value or override "
+            "get_record_state()."
+        )
+        raise TypeError(msg)
+
+    def to_record(self) -> dict[str, Any]:
+        """Returns the player entry used in the ``done`` payload."""
+        return {
+            "id": self.get_id(),
+            "name": self.get_name(),
+            "state": self.get_record_state(),
+        }
 
     @abstractmethod
     def compute_action(self, current_state: GameState, **kwargs) -> Action:

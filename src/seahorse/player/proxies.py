@@ -11,7 +11,7 @@ from seahorse.game.action import Action
 from seahorse.game.game_state import GameState
 from seahorse.game.io_stream import EventMaster, EventSlave
 from seahorse.game.stateless_action import StatelessAction
-from seahorse.player.contrainers import PlayerContainer
+from seahorse.player.containers import PlayerContainer
 from seahorse.player.player import Player
 from seahorse.utils.custom_exceptions import MethodNotImplementedError
 from seahorse.utils.gui_client import GUIClient
@@ -172,6 +172,18 @@ class PlayerProxy(Serializable):
         """
         raise MethodNotImplementedError()
 
+    def get_record_state(self) -> dict:
+        """Returns the JSON-ready state exposed by the underlying player."""
+        return self.to_player().get_record_state()
+
+    def to_record(self) -> dict:
+        """Returns the player entry used in the game master's payload."""
+        return {
+            "id": self.get_id(),
+            "name": self.get_name(),
+            "state": self.get_record_state(),
+        }
+
 
 class ContaineredPlayerProxy(PlayerProxy):
     """
@@ -311,6 +323,16 @@ class ContaineredPlayerProxy(PlayerProxy):
             dict: JSON-serializable dictionary representation.
         """
         return self.containered_player.to_json()
+
+    def to_record(self) -> dict:
+        """Adds the last state-synchronization error, if any."""
+        record = super().to_record()
+        state_error = getattr(
+            self.containered_player, "last_state_error", None
+        )
+        if state_error:
+            record["state_error"] = state_error
+        return record
 
 
 class RemotePlayerProxy(PlayerProxy, EventSlave):
