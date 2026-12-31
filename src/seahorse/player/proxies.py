@@ -1,3 +1,4 @@
+import asyncio
 import functools
 import json
 import time
@@ -202,14 +203,22 @@ class ContaineredPlayerProxy(PlayerProxy):
             and inter-process communication.
     """
 
-    def __init__(self, wrapped_player: Player, gs: type[GameState]) -> None:
+    def __init__(self, wrapped_player: Player, gs: type[GameState], *,
+                 daemon: bool = False) -> None:
         """
         Initializes the ContaineredPlayerProxy.
 
         Args:
             wrapped_player (Player): The player instance to containerize.
+            gs (type[GameState]): Game state class used by the worker.
+            daemon (bool): Whether the worker process is daemonic. Defaults
+                to False so agents can spawn child processes; the container
+                must then be closed explicitly.
         """
-        self.containered_player = PlayerContainer(wrapped_player, gs=gs)
+        self.containered_player = PlayerContainer(
+                wrapped_player,
+                gs=gs,
+                daemon=daemon)
 
     async def play(self, current_state: GameState,
                    remaining_time: float, **kwargs) -> tuple[Action, float]:
@@ -282,7 +291,13 @@ class ContaineredPlayerProxy(PlayerProxy):
 
         Returns:
             Any: The attribute value from the containerized player.
+
+        Raises:
+            AttributeError: If the proxy is not initialized yet or the
+                attribute is a special method.
         """
+        if attr.startswith("__") or "containered_player" not in self.__dict__:
+            raise AttributeError(attr)
         return getattr(self.containered_player, attr)
 
     def __hash__(self) -> int:
@@ -383,6 +398,11 @@ class RemotePlayerProxy(PlayerProxy, EventSlave):
 
         Args:
             label (str): The event name to emit (e.g., "turn", "move").
+
+        Note:
+            The wait for the remote response is bounded by the remaining
+            time supplied by the game master. On timeout, ``TimeoutError``
+            is raised so the master can disqualify the player.
         """
         def meta_wrapper(fun: Callable):
             @functools.wraps(fun)
@@ -400,8 +420,17 @@ class RemotePlayerProxy(PlayerProxy, EventSlave):
                 emit_data = (state_data, remaining_time, kwargs)
                 master = EventMaster.get_instance()
                 await master.sio.emit(label, emit_data, to=self.sid)
-                out = await master.wait_for_next_play(self.sid)
-                return out
+                try:
+                    return await asyncio.wait_for(
+                        master.wait_for_next_play(self.sid),
+                        timeout=remaining_time,
+                    )
+                except TimeoutError as exc:
+                    msg = (
+                        f"Remote player {self} did not answer within "
+                        f"{remaining_time}s"
+                    )
+                    raise TimeoutError(msg) from exc
 
             return wrapper
 
@@ -494,30 +523,36 @@ class RemotePlayerProxy(PlayerProxy, EventSlave):
             Any: The attribute value from the mimic player.
 
         Raises:
-            AttributeError: If the attribute doesn't exist on the mimic player.
+            AttributeError: If the proxy is not initialized yet or the
+                attribute is a special method.
         """
+        if attr.startswith("__") or "mimic" not in self.__dict__:
+            raise AttributeError(attr)
         return getattr(self.mimic, attr)
 
     def __hash__(self) -> int:
         """
-        Retrieves a hash value based on the session ID.
+        Retrieves a stable hash based on the instance ID.
 
         Returns:
-            int: Hash of the session ID, or 0 if not yet connected.
+            int: Hash of the instance identifier.
         """
-        return hash(self.sid)
+        return hash(self.instance_id)
 
     def __eq__(self, __value: object) -> bool:
         """
-        Compares this proxy with another object for equality.
+        Compares this proxy with another remote proxy.
 
         Args:
             __value (object): The object to compare with this proxy.
 
         Returns:
-            bool: True if both objects are RemotePlayerProxies with equal hash.
+            bool: True if both objects are RemotePlayerProxies with the
+                same instance ID.
         """
-        return hash(self) == hash(__value)
+        if not isinstance(__value, RemotePlayerProxy):
+            return NotImplemented
+        return self.instance_id == __value.instance_id
 
     def __str__(self) -> str:
         """Returns a string representation of the remote player.
@@ -554,7 +589,9 @@ class LocalPlayerProxy(PlayerProxy, EventSlave):
     """
 
     def __init__(self, wrapped_player: Player,
-                 gs: type[GameState] = GameState) -> None:
+                 gs: type[GameState] = GameState,
+                 *,
+                 use_worker: bool = False) -> None:
         """
         Initializes a LocalPlayerProxy with a local player and GameState type.
 
@@ -565,19 +602,53 @@ class LocalPlayerProxy(PlayerProxy, EventSlave):
                 The GameState class used for deserializing
                 incoming game states.
                 Defaults to the base GameState class.
+            use_worker (bool):
+                If True, compute actions in a separate
+                [PlayerContainer][seahorse.player.containers.PlayerContainer]
+                process. Defaults to False. The agent must be picklable and
+                importable by the worker process.
         """
         self.wrapped_player = wrapped_player
+        self._worker: PlayerContainer | None = (
+            PlayerContainer(wrapped_player, gs=gs)
+            if use_worker
+            else None
+        )
         self.activate(self.wrapped_player.name, wrapped_player.get_id())
 
         @self.sio.on("turn")
         async def handle_turn(*data):
-            logger.info(f"{self.wrapped_player.name} is playing")
+            logger.info(
+                f"{self.wrapped_player.get_name()} is playing")
             logger.debug(f"Data received : {data}")
-            deserialized = json.loads(data[0])
-            logger.debug(f"Deserialized data : \n{deserialized}")
-            action, _ = await self.play(gs.from_json(data[0], active_player=self),
-                                        remaining_time=data[1], kwargs=data[2])
-            logger.info(f"{self.wrapped_player} played the following action : \n{action}")
+            extra_len = 2
+
+            try:
+                state = gs.from_json(
+                    data[0],
+                    active_player=self.wrapped_player)
+                extra_kwargs = (
+                    data[2]
+                    if len(data) > extra_len and isinstance(data[2], dict)
+                    else {})
+                action, _ = await self.play(
+                    state,
+                    remaining_time=data[1],
+                    **extra_kwargs)
+            except Exception as exc:
+                logger.exception(
+                    f"{self.wrapped_player.get_name()} failed to play"
+                )
+                if self.connected:
+                    await self.sio.emit(
+                        "turn_error",
+                        f"{type(exc).__name__}: {exc}",
+                    )
+                return
+
+            logger.info(
+                f"{self.wrapped_player} played the following action : \n"
+                f"{action}")
 
         @self.sio.on("update_id")
         async def update_id(data):
@@ -629,24 +700,43 @@ class LocalPlayerProxy(PlayerProxy, EventSlave):
                 taken by the player to compute the action.
 
         Note:
+            When the proxy was initialized with ``use_worker=True``,
+            computation and timeout handling are delegated to its
+            PlayerContainer. Otherwise the wrapped player runs in the
+            current process.
+
+        Note:
             The `@event_emitting("action")` decorator ensures
             the result is also broadcast to any connected listeners.
         """
+        if self._worker is not None:
+            return await self._worker.play(
+                current_state=current_state,
+                remaining_time=remaining_time,
+                **kwargs,
+            )
 
-        start = time.time()
-        action = self.wrapped_player\
-            .compute_action(current_state=current_state,
-                            remaining_time=remaining_time,
-                            **kwargs)
-        end = time.time()
+        start = time.monotonic()
+        action = self.wrapped_player.compute_action(
+            current_state=current_state,
+            remaining_time=remaining_time,
+            **kwargs,
+        )
+        end = time.monotonic()
 
-        return (action.get_stateful_action(game_state=current_state), end-start)
+        return (
+            action.get_stateful_action(game_state=current_state),
+            end - start)
 
     async def close(self) -> None:
         """
-        Closes the connection for this local proxy and free up resources.
+        Closes the connection and, in worker mode, stops the player process.
         """
-        return await self.close_connection()
+        try:
+            await self.close_connection()
+        finally:
+            if self._worker is not None:
+                await self._worker.close()
 
     def to_player(self) -> Player:
         """
@@ -685,9 +775,11 @@ class LocalPlayerProxy(PlayerProxy, EventSlave):
             Any: The attribute value from the wrapped player.
 
         Raises:
-            AttributeError:
-                If the attribute doesn't exist on the wrapped player.
+            AttributeError: If the proxy is not initialized yet or the
+                attribute is a special method.
         """
+        if attr.startswith("__") or "wrapped_player" not in self.__dict__:
+            raise AttributeError(attr)
         return getattr(self.wrapped_player, attr)
 
     def __hash__(self) -> int:
@@ -816,13 +908,15 @@ class InteractivePlayerProxy(LocalPlayerProxy):
             try:
                 # TODO: Since we got StatelessAction now
                 # GUI data could be directly put into it
-                data = current_state.convert_gui_data_to_action_data(data_gui)
-                action = StatelessAction(data)
-                action = action.get_stateful_action(current_state)
-
+                data = current_state.convert_gui_data_to_action_data(
+                    data_gui
+                )
             except MethodNotImplementedError:
-                # TODO: handle this case
-                action = Action.from_json(data)
+                data = data_gui
+
+            action = StatelessAction(data).get_stateful_action(
+                current_state
+            )
 
             if action in current_state.get_possible_stateful_actions():
                 break

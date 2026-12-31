@@ -8,7 +8,6 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-import dill
 import socketio
 
 from aiohttp import web
@@ -16,6 +15,8 @@ from loguru import logger
 
 from seahorse.game.action import Action
 from seahorse.game.game_state import GameState
+from seahorse.utils.serializer import Serializable
+
 
 class EventSlave:
     """
@@ -320,8 +321,11 @@ class EventMaster:
                     self._identified_clients[self._sid2ident[sid]]["incoming"]\
                             .appendleft((action, elapsed))
                 # Plainly throw away packets from disconnected clients
-                except KeyError:
-                    pass
+                except KeyError as exc:
+                    logger.debug(
+                        f"Discarding action from unidentified client "
+                        f"{sid}: {exc}"
+                    )
 
             @self.sio.on("identify")
             async def handle_identify(sid: str, data: str):
@@ -356,6 +360,28 @@ class EventMaster:
                     "attached": False
                 }
 
+            @self.sio.on("turn_error")
+            async def handle_turn_error(sid: str, message: str):
+                """
+                Handles an error reported by a remote player.
+
+                Args:
+                    sid (str): Session ID of the client reporting the error.
+                    message (str): Error description sent by the client.
+                """
+                try:
+                    idf = self._sid2ident[sid]
+                    client = self._identified_clients[idf]
+                except KeyError:
+                    return
+
+                logger.warning(
+                    f"Player {idf} reported an error: {message}"
+                )
+                client["incoming"].appendleft(
+                    (RuntimeError(message), 0.0)
+                )
+
             # Setting the singleton instance
             EventMaster._instance = self
 
@@ -371,20 +397,28 @@ class EventMaster:
 
         Returns:
             The received action as a [StatefulAction][....stateful_action.StatefulAction]
-
             Time difference (computation time) from the client
+
+        Raises:
+            RuntimeError: If the remote player reported an execution error.
         """
         # TODO: revise sanity checks to avoid critical errors
-        # TODO: this force to emit a statefull action, it should be rework to accept all action types
+        # TODO: this force to emit a statefull action
+        # it should be rework to accept all action types
         logger.info(f"Waiting for next play from {self._sid2ident[sid]}")
-        while not len(self._identified_clients[self._sid2ident[sid]]["incoming"]):
+        id_client = self._identified_clients[self._sid2ident[sid]]
+        while not len(id_client["incoming"]):
             await asyncio.sleep(.1)
-        logger.info("Action received")
-        action_json, time_diff = self._identified_clients[self._sid2ident[sid]]["incoming"].pop()
+        logger.info("Response received")
+        action_json, time_diff = id_client["incoming"].pop()
+        if isinstance(action_json, BaseException):
+            raise action_json
         if isinstance(action_json, str):
             action_json = json.loads(action_json)
 
-        action_type = dill.loads(action_json["__action_type__"])
+        action_type = Serializable.decode_type(
+            action_json["__action_type__"]
+        )
         action = action_type.from_json(action_json)
 
         return action, time_diff
@@ -402,7 +436,8 @@ class EventMaster:
                 If None, uses the first available event.
 
         Returns:
-            The event data as a string, None if no matching event was found (after flushing).
+            The event data as a string,
+            None if no matching event was found (after flushing).
 
         Note:
             Stale events can be filtered out using `flush_until`
@@ -524,8 +559,10 @@ class EventMaster:
             for pending_task in all_pending_tasks:
                 try:
                     pending_task.cancel()
-                except asyncio.CancelledError:
-                    pass
+                except asyncio.CancelledError as exc:
+                    logger.debug(
+                        f"Pending task was already cancelled: {exc}"
+                    )
 
             # Cleanup runner to release socket
             await self.runner.cleanup()

@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 import json
-
-from typing import TYPE_CHECKING
-
-import dill
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
 
 from seahorse.game.action import Action
 from seahorse.game.stateful_action import StatefulAction
 from seahorse.utils.custom_exceptions import NoGameStateProvidedError
+from seahorse.utils.serializer import Serializable
 
 if TYPE_CHECKING:
     from seahorse.game.game_state import GameState
@@ -82,27 +81,52 @@ class StatelessAction(Action):
 
         return StatefulAction(game_state, game_state.apply_action(self))
 
+    @staticmethod
+    def _freeze(value: Any) -> Any:
+        """
+        Converts nested action data into hashable, canonical values.
+
+        Mappings become frozensets of ``(key, value)`` pairs, sequences
+        become tuples, and sets become frozensets. Dictionary insertion
+        order therefore has no effect on hashing or equality.
+        """
+        if isinstance(value, Mapping):
+            return frozenset(
+                (
+                    StatelessAction._freeze(key),
+                    StatelessAction._freeze(item),
+                )
+                for key, item in value.items()
+            )
+        if isinstance(value, (list, tuple)):
+            return tuple(StatelessAction._freeze(item) for item in value)
+        if isinstance(value, (set, frozenset)):
+            return frozenset(StatelessAction._freeze(item) for item in value)
+        return value
+
     def __hash__(self) -> int:
         """
-        Computes a hash based on the action's data.
+        Computes an order-independent hash from the action's data.
 
         Returns:
             int: Hash value for use in dictionaries and sets.
         """
-        return hash(tuple(self.data.items()))
+        return hash(self._freeze(self.data))
 
-    def __eq__(self, value: StatelessAction) -> bool:
+    def __eq__(self, value: object) -> bool:
         """
-        Compares two StatelessActions for equality.
+        Compares two StatelessActions structurally.
 
         Args:
-            value (StatelessAction):
-                Other StatelessAction to compare with.
+            value (object): Other object to compare with.
 
         Returns:
-            bool: True if both actions have the same data, False otherwise.
+            bool: True if both actions have the same canonical data,
+                False otherwise.
         """
-        return hash(self) == hash(value)
+        if not isinstance(value, StatelessAction):
+            return NotImplemented
+        return self._freeze(self.data) == self._freeze(value.data)
 
     def __str__(self) -> str:
         """
@@ -118,13 +142,35 @@ class StatelessAction(Action):
         Serializes the action to a JSON-compatible dictionary.
 
         Returns:
-            dict: Dictionary containing all action data, ready for
-                network transmission or storage.
+            dict: Dictionary containing all action data and the encoded
+                concrete action class.
         """
-        return self.__dict__ | {"__action_type__": dill.dumps(type(self))}
+        return {
+            **self.__dict__,
+            "__action_type__": Serializable.encode_type(type(self)),
+        }
 
     @classmethod
     def from_json(cls, data: str | dict) -> StatelessAction:
+        """Restores a stateless action, including its concrete subclass.
+
+        Args:
+            data (str | dict): JSON string or decoded payload produced by
+                ``to_json()``.
+
+        Returns:
+            StatelessAction: Action reconstructed as its encoded concrete
+                class, with all additional subclass attributes restored.
+        """
         if isinstance(data, str):
             data = json.loads(data)
-        return StatelessAction(data["data"])
+
+        action_type = Serializable.decode_type(data["__action_type__"])
+        obj = action_type.__new__(action_type)
+
+        for key, value in data.items():
+            if key == "__action_type__":
+                continue
+            setattr(obj, key, value)
+
+        return obj
